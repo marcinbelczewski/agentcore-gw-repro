@@ -1,112 +1,126 @@
-# AgentCore Gateway dynamic MCP target session repro
+# AgentCore Gateway dynamic MCP target interceptor/JWT repro
 
-This repository is a small reproducible case for an AgentCore Gateway dynamic MCP target session issue. It deploys one MCP server to AgentCore Runtime and exposes it through two AgentCore Gateways that point at the same runtime target:
+This repository is a small reproducible case for an AgentCore Gateway dynamic MCP target issue where target authorization is supplied by a Gateway REQUEST interceptor.
 
-- `agentcore-gw-repro-default`, target `listing_mode = "DEFAULT"`
-- `agentcore-gw-repro-dynamic`, target `listing_mode = "DYNAMIC"`
+It deploys:
 
-The original failure was in the dynamic gateway path. Dynamic tool discovery initialized the runtime target with an invalid `mcp-session-id`: the value was the AgentCore Gateway target ID, not a session ID previously issued by the MCP server. The target correctly returned `404` for the unknown session, and the gateway did not retry initialization without the bad session header.
+- one stateful FastMCP server to AgentCore Runtime (`STATELESS_HTTP=false`)
+- one stateless FastMCP server to AgentCore Runtime (`STATELESS_HTTP=true`)
+- one dynamic AgentCore Gateway that uses MCP sessions and targets the stateful runtime
+- one dynamic AgentCore Gateway with Gateway MCP `session_configuration` omitted and targets the stateless runtime
+- one Cognito user pool/client for client-credentials JWTs
+- one Gateway REQUEST interceptor Lambda that mints a Cognito access token and injects it as `Authorization: Bearer <token>`
 
-AWS has since indicated that this service-side issue is fixed. This repo now verifies the current expected behavior without any runtime-side session-header workaround:
+Both AgentCore Runtime targets are protected by a custom JWT authorizer. The Gateway targets intentionally have no static credential provider configuration; target authorization is expected to come from the interceptor-generated `Authorization` header.
 
-- direct runtime MCP calls pass
-- default gateway MCP calls pass
-- dynamic gateway MCP calls pass
-- runtime logs show the first dynamic target `initialize` does **not** use the gateway target ID as `mcp-session-id`
+This models systems where outbound target authorization must be dynamic and cannot be represented by a static Gateway credential provider.
 
-MCP sessions matter for AgentCore Runtime targets even when the tool implementation itself is stateless. A stable target session lets AgentCore keep the runtime instance warm between target calls, reducing cold starts and latency.
+## Current finding
+
+Direct calls to both AgentCore Runtime endpoints with a Cognito client-credentials JWT work.
+
+The Gateway with MCP sessions enabled fails during dynamic `tools/list` target initialization with:
+
+```text
+MCP initialization failed: Authorization error when sending message
+```
+
+The Gateway with MCP `session_configuration` omitted and a stateless MCP target works: it lists `calc___add` and successfully calls it.
+
+This demonstrates that the REQUEST interceptor can mint and inject target authorization headers for normal stateless target calls, but the Gateway's internal stateful MCP target-session initialization does not use the interceptor-injected target authorization header.
+
+A related observation: a `DEFAULT` listing target is not useful for this repro. When target auth depends on a request interceptor, create/update-time default tool discovery happens outside a client request/interceptor context and fails authorization immediately. This repro therefore uses dynamic targets only.
 
 ## Repository layout
 
-- `main.py` contains a minimal FastMCP server with one `add(a, b)` tool. It also installs diagnostic ASGI middleware that logs inbound requests and outbound responses.
-- `infra/` contains Terraform for the AgentCore Runtime, both gateways, both targets, IAM roles, and generated `.env` values.
-- `test_deployed.py` contains three deployed tests:
-  - direct runtime MCP call
-  - default gateway MCP call
-  - dynamic gateway MCP call
+- `main.py` contains a minimal FastMCP server with one `add(a, b)` tool. It uses `STATELESS_HTTP` to choose FastMCP `stateless_http` mode and logs inbound requests/outbound responses.
+- `interceptor/request_logger.py` contains the Gateway REQUEST interceptor Lambda. It logs each interceptor event with sensitive headers redacted, obtains a Cognito client-credentials access token, and injects `Authorization: Bearer <token>` into the transformed MCP request headers.
+- `infra/` contains Terraform for both AgentCore Runtimes, both Gateways, dynamic targets, Cognito resources, interceptor Lambda, IAM roles, and generated `.env` values.
+- `test_deployed.py` contains deployed tests that encode the expected behavior.
 
 ## Deploy
 
-This project uses a zip based AgentCore Runtime package. The Makefile builds `dist/`, uploads it through Terraform, creates both gateways, and writes `.env` in the repository root.
+This project uses a zip based AgentCore Runtime package. The Makefile builds `dist/`, uploads it through Terraform, creates the runtime/gateway/interceptor infrastructure, and writes `.env` in the repository root.
 
 ```bash
 make deploy
 ```
 
-The generated `.env` includes:
+The generated `.env` includes runtime/gateway URLs and Cognito client-credentials values:
 
 ```text
 RUNTIME_URL=...
-DEFAULT_GATEWAY_URL=...
-DEFAULT_GATEWAY_TARGET_ID=...
+STATELESS_RUNTIME_URL=...
 DYNAMIC_GATEWAY_URL=...
+DYNAMIC_GATEWAY_ID=...
 DYNAMIC_GATEWAY_TARGET_ID=...
+STATELESS_GATEWAY_URL=...
+STATELESS_GATEWAY_ID=...
+STATELESS_GATEWAY_TARGET_ID=...
+COGNITO_TOKEN_URL=...
+COGNITO_CLIENT_ID=...
+COGNITO_CLIENT_SECRET=...
+COGNITO_SCOPE=...
 ```
 
-The pytest configuration loads `.env` automatically via `pytest-dotenv`.
+The pytest configuration loads `.env` automatically via `pytest-dotenv`. The file contains `COGNITO_CLIENT_SECRET` and is intentionally ignored by git.
 
-## Verify the current service behavior
-
-Deploy and run the deployed tests:
+## Run the repro
 
 ```bash
-make deploy
 uv run pytest -q -s test_deployed.py
 ```
 
 Expected behavior:
 
 - `test_runtime_mcp_lists_tools_and_answers_tool_call` passes.
-- `test_default_tools_resolution_mcp_lists_tools_and_answers_tool_call` passes.
-- `test_dynamic_tools_resolution_mcp_lists_tools_and_answers_tool_call` passes.
+- `test_stateless_runtime_mcp_lists_tools_and_answers_tool_call` passes.
+- `test_dynamic_tools_resolution_with_stateful_target_sessions_fails_authorization` passes by asserting that the stateful Gateway path fails authorization during target initialization.
+- `test_dynamic_tools_resolution_without_mcp_sessions_lists_tools_and_answers_tool_call` passes.
 
-The dynamic gateway should list `calc___add` and successfully call it.
-
-## What to check in runtime logs
-
-For the fixed behavior, the first dynamic target-side `initialize` from `genesis-gateway` should not carry `mcp-session-id=<gateway target id>`.
-
-A healthy dynamic flow looks like this:
+The expected overall pytest result is therefore:
 
 ```text
-client -> dynamic gateway: initialize
-client -> dynamic gateway: tools/list
-
-dynamic gateway -> runtime target: initialize without mcp-session-id
-runtime target -> dynamic gateway: 200, mcp-session-id=<valid runtime session>
-dynamic gateway -> runtime target: notifications/initialized with mcp-session-id=<valid runtime session>
-dynamic gateway -> runtime target: tools/list with mcp-session-id=<valid runtime session>
-
-client -> dynamic gateway: tools/call calc___add
-dynamic gateway -> runtime target: tools/call add with mcp-session-id=<valid runtime session>
+4 passed
 ```
 
-A valid FastMCP session ID currently looks like a 32 character hex value, for example:
+## Intended target-auth flow
 
 ```text
-b7a4899d40484eebb6bd287bdc7bda78
+client -> gateway: initialize/tools/list/tools/call, signed with AWS IAM/SigV4
+Gateway REQUEST interceptor runs
+interceptor -> Cognito: client_credentials token request
+interceptor -> gateway: transformed MCP request with Authorization: Bearer <Cognito access token>
+gateway -> runtime target: target MCP request using interceptor-injected Bearer token
+runtime target -> gateway: MCP response
 ```
 
-The historical broken behavior looked like this:
+Observed behavior:
 
-```text
-dynamic gateway -> runtime target: initialize with mcp-session-id=<gateway target id>
-runtime target -> dynamic gateway: 404 unknown session
-```
-
-## Remaining behavior to watch
-
-The primary failure appears fixed, but runtime logs may still show extra initialization traffic. A successful dynamic test can still include repeated `initialize` and `notifications/initialized` requests to the same runtime target session before normal operations such as `tools/list` and `tools/call`.
-
-The runtime can also receive a `managed-runtime-bundle` request from `localhost` using `protocolVersion = "2024-11-05"`, while the gateway uses `2025-11-25`. This request is generated by the AgentCore runtime environment, not by this repository's test client.
+- This works when Gateway MCP `session_configuration` is omitted and the target MCP server is stateless.
+- This fails when Gateway MCP sessions are enabled and the target MCP server is stateful, because the internal target-session initialization path fails JWT authorization.
 
 ## Useful log commands
 
-Get the current runtime log group name from Terraform state:
+Get runtime log group names from Terraform state:
+
+```bash
+terraform -chdir=infra state show aws_bedrockagentcore_agent_runtime.mcp | grep agent_runtime_id
+terraform -chdir=infra state show aws_bedrockagentcore_agent_runtime.mcp_stateless | grep agent_runtime_id
+```
+
+Tail the stateful runtime logs:
 
 ```bash
 RUNTIME_ID=$(jq -r '.resources[] | select(.type=="aws_bedrockagentcore_agent_runtime" and .name=="mcp") | .instances[0].attributes.agent_runtime_id' infra/terraform.tfstate)
 aws logs tail "/aws/bedrock-agentcore/runtimes/${RUNTIME_ID}-DEFAULT" --follow
+```
+
+Tail the stateless runtime logs:
+
+```bash
+STATELESS_RUNTIME_ID=$(jq -r '.resources[] | select(.type=="aws_bedrockagentcore_agent_runtime" and .name=="mcp_stateless") | .instances[0].attributes.agent_runtime_id' infra/terraform.tfstate)
+aws logs tail "/aws/bedrock-agentcore/runtimes/${STATELESS_RUNTIME_ID}-DEFAULT" --follow
 ```
 
 Gateway vended logs are configured under `/aws/vendedlogs/bedrock-agentcore/gateway/<gateway-id>`:
@@ -114,21 +128,16 @@ Gateway vended logs are configured under `/aws/vendedlogs/bedrock-agentcore/gate
 ```bash
 source .env
 aws logs tail "/aws/vendedlogs/bedrock-agentcore/gateway/${DYNAMIC_GATEWAY_ID}" --follow
+aws logs tail "/aws/vendedlogs/bedrock-agentcore/gateway/${STATELESS_GATEWAY_ID}" --follow
 ```
 
-Search recent runtime logs for the historical bad session value:
+The request interceptor Lambda writes to `/aws/lambda/agentcore-gw-repro-request-interceptor`:
 
 ```bash
-source .env
-RUNTIME_ID=$(jq -r '.resources[] | select(.type=="aws_bedrockagentcore_agent_runtime" and .name=="mcp") | .instances[0].attributes.agent_runtime_id' infra/terraform.tfstate)
-SINCE_MS=$(($(date -u +%s) * 1000 - 3600000))
-aws logs filter-log-events \
-  --log-group-name "/aws/bedrock-agentcore/runtimes/${RUNTIME_ID}-DEFAULT" \
-  --start-time "$SINCE_MS" \
-  --filter-pattern "$DYNAMIC_GATEWAY_TARGET_ID"
+aws logs tail /aws/lambda/agentcore-gw-repro-request-interceptor --follow
 ```
 
-Expected result for fixed behavior: no runtime log events containing the dynamic gateway target ID as an MCP session header.
+With `pass_request_headers = true`, the interceptor logs client-to-gateway MCP messages and redacts sensitive headers such as `Authorization`, cookies, and AWS security tokens before writing to stdout.
 
 ## Cleanup
 

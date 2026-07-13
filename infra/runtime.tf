@@ -122,6 +122,14 @@ resource "aws_bedrockagentcore_agent_runtime" "mcp" {
   agent_runtime_name = local.name_normalized
   role_arn           = aws_iam_role.runtime.arn
 
+  authorizer_configuration {
+    custom_jwt_authorizer {
+      discovery_url   = "https://cognito-idp.${data.aws_region.current.region}.amazonaws.com/${aws_cognito_user_pool.auth.id}/.well-known/openid-configuration"
+      allowed_clients = [aws_cognito_user_pool_client.interceptor.id]
+      allowed_scopes  = [local.cognito_scope]
+    }
+  }
+
   agent_runtime_artifact {
     code_configuration {
       runtime     = "PYTHON_3_14"
@@ -145,5 +153,51 @@ resource "aws_bedrockagentcore_agent_runtime" "mcp" {
   lifecycle_configuration {
     max_lifetime                 = 60
     idle_runtime_session_timeout = 60
+  }
+
+  environment_variables = {
+    STATELESS_HTTP = "false"
+  }
+}
+
+resource "aws_bedrockagentcore_agent_runtime" "mcp_stateless" {
+  agent_runtime_name = "${local.name_normalized}_stateless"
+  role_arn           = aws_iam_role.runtime.arn
+
+  authorizer_configuration {
+    custom_jwt_authorizer {
+      discovery_url   = "https://cognito-idp.${data.aws_region.current.region}.amazonaws.com/${aws_cognito_user_pool.auth.id}/.well-known/openid-configuration"
+      allowed_clients = [aws_cognito_user_pool_client.interceptor.id]
+      allowed_scopes  = [local.cognito_scope]
+    }
+  }
+
+  agent_runtime_artifact {
+    code_configuration {
+      runtime     = "PYTHON_3_14"
+      entry_point = ["main.py"]
+      code {
+        s3 {
+          bucket = aws_s3_bucket.code.bucket
+          prefix = aws_s3_object.package.key
+        }
+      }
+    }
+  }
+  network_configuration {
+    network_mode = "PUBLIC"
+  }
+
+  protocol_configuration {
+    server_protocol = "MCP"
+  }
+
+  lifecycle_configuration {
+    max_lifetime                 = 60
+    idle_runtime_session_timeout = 60
+  }
+
+  environment_variables = {
+    STATELESS_HTTP = "true"
   }
 }

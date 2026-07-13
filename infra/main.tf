@@ -36,12 +36,17 @@ resource "local_file" "env" {
   content = <<-EOT
 AWS_REGION=${data.aws_region.current.region}
 RUNTIME_URL=https://bedrock-agentcore.${data.aws_region.current.region}.amazonaws.com/runtimes/${urlencode(aws_bedrockagentcore_agent_runtime.mcp.agent_runtime_arn)}/invocations
-DEFAULT_GATEWAY_URL=${aws_bedrockagentcore_gateway.default.gateway_url}
-DEFAULT_GATEWAY_ID=${aws_bedrockagentcore_gateway.default.gateway_id}
-DEFAULT_GATEWAY_TARGET_ID=${aws_bedrockagentcore_gateway_target.default.target_id}
+STATELESS_RUNTIME_URL=https://bedrock-agentcore.${data.aws_region.current.region}.amazonaws.com/runtimes/${urlencode(aws_bedrockagentcore_agent_runtime.mcp_stateless.agent_runtime_arn)}/invocations
 DYNAMIC_GATEWAY_URL=${aws_bedrockagentcore_gateway.dynamic.gateway_url}
 DYNAMIC_GATEWAY_ID=${aws_bedrockagentcore_gateway.dynamic.gateway_id}
 DYNAMIC_GATEWAY_TARGET_ID=${aws_bedrockagentcore_gateway_target.dynamic.target_id}
+STATELESS_GATEWAY_URL=${aws_bedrockagentcore_gateway.stateless.gateway_url}
+STATELESS_GATEWAY_ID=${aws_bedrockagentcore_gateway.stateless.gateway_id}
+STATELESS_GATEWAY_TARGET_ID=${aws_bedrockagentcore_gateway_target.stateless.target_id}
+COGNITO_TOKEN_URL=https://${aws_cognito_user_pool_domain.auth.domain}.auth.${data.aws_region.current.region}.amazoncognito.com/oauth2/token
+COGNITO_CLIENT_ID=${aws_cognito_user_pool_client.interceptor.id}
+COGNITO_CLIENT_SECRET=${aws_cognito_user_pool_client.interceptor.client_secret}
+COGNITO_SCOPE=${local.cognito_scope}
 EOT
 
   filename = "${path.module}/../.env"

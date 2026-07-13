@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from typing import Any
 
@@ -10,13 +11,20 @@ import logging
 
 logging.disable(logging.CRITICAL)
 
+STATELESS_HTTP = os.getenv("STATELESS_HTTP", "").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
 mcp = FastMCP(
     "agentcore-gw-repro",
     host="0.0.0.0",
     port=8000,
     streamable_http_path="/mcp",
     json_response=True,
-    stateless_http=False,
+    stateless_http=STATELESS_HTTP,
 )
 
 
