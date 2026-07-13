@@ -146,8 +146,4 @@ resource "aws_bedrockagentcore_agent_runtime" "mcp" {
     max_lifetime                 = 60
     idle_runtime_session_timeout = 60
   }
-
-  environment_variables = {
-    "STRIP_MCP_SESSION_ID_ON_INITIALIZE" = "no"
-  }
 }

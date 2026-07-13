@@ -1,6 +1,4 @@
 import json
-import os
-import re
 import sys
 from typing import Any
 
@@ -11,17 +9,6 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import logging
 
 logging.disable(logging.CRITICAL)
-
-STRIP_MCP_SESSION_ID_ON_INITIALIZE = os.getenv("STRIP_MCP_SESSION_ID_ON_INITIALIZE", "").lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-MCP_SESSION_ID_HEX_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
-MCP_SESSION_ID_UUID_PATTERN = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
 
 mcp = FastMCP(
     "agentcore-gw-repro",
@@ -53,25 +40,6 @@ class DumpHTTPRequestMiddleware:
             more_body = message.get("more_body", False)
 
         body = b"".join(body_chunks)
-        stripped_session_id_values: list[str] = []
-        preserved_session_id_values: list[str] = []
-        if STRIP_MCP_SESSION_ID_ON_INITIALIZE and self._is_initialize_request(body):
-            original_headers = scope.get("headers", [])
-            stripped_headers = []
-            for name, value in original_headers:
-                if name.lower() == b"mcp-session-id":
-                    session_id = value.decode("latin-1")
-                    if self._looks_like_valid_mcp_session_id(session_id):
-                        preserved_session_id_values.append(session_id)
-                        stripped_headers.append((name, value))
-                    else:
-                        stripped_session_id_values.append(session_id)
-                else:
-                    stripped_headers.append((name, value))
-            if stripped_session_id_values:
-                scope = dict(scope)
-                scope["headers"] = stripped_headers
-
         should_log = not self._is_ping_request(body)
 
         if should_log:
@@ -92,10 +60,6 @@ class DumpHTTPRequestMiddleware:
                 "body_bytes": len(body),
                 "body": body.decode("utf-8", errors="replace"),
             }
-            if stripped_session_id_values:
-                request_dump["stripped_mcp_session_id_on_initialize"] = stripped_session_id_values
-            if preserved_session_id_values:
-                request_dump["preserved_mcp_session_id_on_initialize"] = preserved_session_id_values
             print(json.dumps(request_dump, separators=(",", ":"), default=str), file=sys.stdout, flush=True)
 
         already_replayed = False
@@ -145,25 +109,6 @@ class DumpHTTPRequestMiddleware:
                 header_value = "<redacted>"
             headers.append([header_name, header_value])
         return headers
-
-    @staticmethod
-    def _looks_like_valid_mcp_session_id(session_id: str) -> bool:
-        # FastMCP currently emits UUID4-style values as 32 hex characters; accept
-        # canonical hyphenated UUIDs too, to avoid stripping legitimate sessions if
-        # the server/session implementation changes representation.
-        return bool(
-            MCP_SESSION_ID_HEX_PATTERN.fullmatch(session_id)
-            or MCP_SESSION_ID_UUID_PATTERN.fullmatch(session_id)
-        )
-
-    @staticmethod
-    def _is_initialize_request(body: bytes) -> bool:
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return False
-
-        return isinstance(payload, dict) and payload.get("method") == "initialize"
 
     @staticmethod
     def _is_ping_request(body: bytes) -> bool:
